@@ -5,12 +5,10 @@ from langchain_community.embeddings import FastEmbedEmbeddings
 from dotenv import load_dotenv 
 from langchain_classic.retrievers import EnsembleRetriever
 import os 
-from langchain_core.runnables import RunnableLambda , RunnablePassthrough
+from langchain_core.runnables import RunnableLambda
 from fastembed import LateInteractionTextEmbedding
-import numpy as np
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from langchain_openai import ChatOpenAI
 
 load_dotenv(override = True)
 url = os.getenv("cluster_endpoint")
@@ -35,37 +33,23 @@ sparse_vectorstore =  QdrantVectorStore(client = client ,
                                         retrieval_mode = RetrievalMode.SPARSE ,
                                         sparse_vector_name = "sparse")
 
-dense_retriever = dense_vectorstore.as_retriever(search_kwargs = {"k": 20})
+def hybrid_retrieve(question, qdrant_filter=None, k=20):
+    """Dense + sparse search, both restricted by the same filter, fused by EnsembleRetriever.
+    The filter runs inside Qdrant, so k results still come back from the matching points."""
+    search_kwargs = {"k": k, "filter": qdrant_filter}
+    ensemble = EnsembleRetriever(
+        retrievers=[
+            dense_vectorstore.as_retriever(search_kwargs=search_kwargs),
+            sparse_vectorstore.as_retriever(search_kwargs=search_kwargs),
+        ],
+        weights=[0.6, 0.4],
+        id_key="_id",   # de-duplicate by Qdrant point id
+    )
+    return ensemble.invoke(question)
 
-sparse_retriever = sparse_vectorstore.as_retriever(search_kwargs = {"k": 20})
+colbert_model = LateInteractionTextEmbedding(model_name= "answerdotai/answerai-colbert-small-v1")
 
-ensemble_retriever = EnsembleRetriever(
-    retrievers= [dense_retriever ,  sparse_retriever ] ,
-    weights = [0.6 , 0.4] ,
-    id_key = "_id"
-)
 
-colbert = LateInteractionTextEmbedding(model_name= "answerdotai/answerai-colbert-small-v1")
-
-def colbert_rerank(question , candidate_k = 20 , final_k = 5):
-    docs = ensemble_retriever.invoke(question)[:candidate_k] 
-    if not docs:
-        return []
-
-    query_embeddings = next(colbert.query_embed(question))
-    texts = [doc.page_content for doc in docs ]
-    doc_embeddings = list(colbert.embed(texts))
-    scores = []
-    for doc_embedding in doc_embeddings:
-        similarity_matrix = np.matmul(query_embeddings , doc_embedding.T)
-        maxsim_score = similarity_matrix.max(axis = 1).sum()
-        scores.append(float(maxsim_score))
-    for doc , score in zip(docs , scores):
-        doc.metadata['colbert_score'] = score
-    ranked_score = sorted(docs , key = lambda doc : doc.metadata['colbert_score'] , reverse = True)
-    return ranked_score[:final_k]
-
-reranking_retriever =  RunnableLambda(colbert_rerank)
 
 
 prompt = ChatPromptTemplate.from_template("""
@@ -88,8 +72,63 @@ def format_docs(docs):
 
 llm =  ChatOpenAI(model = "gpt-6-luna" , reasoning_effort="none")
 
-def answer(question : str):
-    rag_chain =  ({ "context" : reranking_retriever | format_docs  , "question" : RunnablePassthrough() } |
-                   prompt | llm | StrOutputParser()) 
-    response =  rag_chain.invoke(question)
-    return response
+def _match(key, value):
+    # One value -> exact match; a list -> match any of them
+    if isinstance(value, (list, tuple, set)):
+        return models.FieldCondition(key=key, match=models.MatchAny(any=list(value)))
+    return models.FieldCondition(key=key, match=models.MatchValue(value=value))
+
+
+def build_filter(title=None, document_title=None, page_from=None, page_to=None):
+    """Build a Qdrant filter from metadata. Every condition given must hold (AND).
+    Returns None when nothing is set, which means no filtering."""
+    must = []
+    if title:
+        must.append(_match("metadata.title", title))
+    if document_title:
+        must.append(_match("metadata.document_title", document_title))
+    if page_from is not None or page_to is not None:
+        must.append(models.FieldCondition(
+            key="metadata.page_number",
+            range=models.Range(gte=page_from, lte=page_to),
+        ))
+    return models.Filter(must=must) if must else None
+
+
+def colbert_rerank(question, qdrant_filter=None, candidate_k=20, final_k=5):
+
+    # 1. Retrieve candidate documents (metadata filter applied in Qdrant)
+    docs = hybrid_retrieve(question, qdrant_filter, k=candidate_k)[:candidate_k]
+
+    if not docs:
+        return []
+
+    # 2. Query token embeddings
+    query_embedding = next(colbert_model.query_embed(question))
+
+    # 3. Document token embeddings
+    doc_embeddings = list(colbert_model.embed([doc.page_content for doc in docs]))
+
+    # 4 + 5. MaxSim score for each doc, stored in its metadata
+    for doc, emb in zip(docs, doc_embeddings):
+        doc.metadata["colbert_score"] = float((query_embedding @ emb.T).max(axis=1).sum())
+
+    # 6. Sort by ColBERT score
+    ranked_docs = sorted(docs, key=lambda d: d.metadata["colbert_score"], reverse=True)
+
+    return ranked_docs[:final_k]
+
+
+# Input: {"question": str, "filter": models.Filter | None}
+reranking_retriever = RunnableLambda(
+    lambda inputs: colbert_rerank(inputs["question"], inputs.get("filter"))
+)
+
+answer_chain = prompt | llm | StrOutputParser()
+
+def answer(question , qdrant_filter = None):
+    docs = colbert_rerank(question , qdrant_filter)
+    if not docs:
+        return "I don't have sufficient information to answer this"
+    return answer_chain.invoke({"context" : format_docs(docs) , "question" : question })
+
