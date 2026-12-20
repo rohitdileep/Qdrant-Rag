@@ -4,11 +4,17 @@ from qdrant_client import QdrantClient , models
 from langchain_community.embeddings import FastEmbedEmbeddings  
 from dotenv import load_dotenv 
 from langchain_classic.retrievers import EnsembleRetriever
-import os 
+import os , time , hashlib
 from langchain_core.runnables import RunnableLambda
 from fastembed import LateInteractionTextEmbedding
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
+from redisvl.extensions.cache.llm import SemanticCache
+from redisvl.utils.vectorize import CustomTextVectorizer
+from redisvl.query.filter import Tag
+
+
+
 
 load_dotenv(override = True)
 url = os.getenv("cluster_endpoint")
@@ -126,9 +132,54 @@ reranking_retriever = RunnableLambda(
 
 answer_chain = prompt | llm | StrOutputParser()
 
-def answer(question , qdrant_filter = None):
-    docs = colbert_rerank(question , qdrant_filter)
-    if not docs:
-        return "I don't have sufficient information to answer this"
-    return answer_chain.invoke({"context" : format_docs(docs) , "question" : question })
+# def answer(question , qdrant_filter = None):
+#     docs = colbert_rerank(question , qdrant_filter)
+#     if not docs:
+#         return "I don't have sufficient information to answer this"
+#     return answer_chain.invoke({"context" : format_docs(docs) , "question" : question })
+
+
+
+
+redis_url = (
+    f"redis://{os.getenv('redis_username', 'default')}:{os.getenv('redis_password')}"
+    f"@{os.getenv('redis_host')}:{os.getenv('redis_port')}"
+)
+
+cache = SemanticCache(
+    name="rag_cache",
+    redis_url=redis_url,
+    vectorizer=CustomTextVectorizer(embed=dense_embedding.embed_query),
+    distance_threshold=0.08,
+    ttl=3600,
+    refresh_ttl_on_hit=False,
+    filterable_fields=[{"name": "filter_key", "type": "tag"}],
+)
+
+
+def filter_key(qdrant_filter) -> str:
+    """No filter -> 'none'. Same filter -> same short key."""
+    if qdrant_filter is None:
+        return "none"
+    return hashlib.md5(qdrant_filter.model_dump_json().encode()).hexdigest()[:16]
+
+
+def cached_answer(question: str, qdrant_filter=None) -> str:
+    key = filter_key(qdrant_filter)
+    t = time.time()
+
+    # 1. Look for a similar question already answered (same filter only)
+    hits = cache.check(prompt=question, filter_expression=Tag("filter_key") == key, num_results=1)
+    if hits:
+        print(f"[CACHE HIT] {time.time() - t:.2f}s  (matched: {hits[0]['prompt']!r})")
+        return hits[0]["response"]
+
+    # 2. Miss: run the full RAG pipeline
+    result = answer(question, qdrant_filter)
+
+    # 3. Save it; it expires after the TTL
+    cache.store(prompt=question, response=result, filters={"filter_key": key})
+    print(f"[GENERATED] {time.time() - t:.2f}s")
+    return result
+
 
