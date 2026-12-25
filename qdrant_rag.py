@@ -175,7 +175,7 @@ def cached_answer(question: str, qdrant_filter=None) -> str:
         return hits[0]["response"]
 
     # 2. Miss: run the full RAG pipeline
-    result = answer(question, qdrant_filter)
+    result = answer_chain.invoke(question, qdrant_filter)
 
     # 3. Save it; it expires after the TTL
     cache.store(prompt=question, response=result, filters={"filter_key": key})

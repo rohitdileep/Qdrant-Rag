@@ -1,17 +1,20 @@
 from typing import Annotated
-
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
+from db import create_tables , get_history , save_chat , get_stats
+from gaurdrails import guarded_answer
+from qdrant_rag import COLLECTION, build_filter, client, colbert_rerank, filter_key
 
-from qdrant_rag import COLLECTION, build_filter, cached_answer, client, colbert_rerank
 
 
+@asynccontextmanager
+async def lifespan(app : FastAPI):
+    create_tables()
+    yield 
 
-app = FastAPI(
-    title="Qdrant RAG API",
-    description="Hybrid (dense + BM25) retrieval with ColBERT reranking over Qdrant.",
-    version="1.1.0",
-)
+app = FastAPI(title="Qdrant RAG API", description="Hybrid (dense + BM25) retrieval with ColBERT reranking over Qdrant.", lifespan = lifespan )
+
 
 
 class AskRequest(BaseModel):
@@ -32,9 +35,19 @@ class AskRequest(BaseModel):
         return build_filter(title=self.title, page_from=self.page_from, page_to=self.page_to)
 
 
+class AskSource(BaseModel):
+    title: str | None
+    page: int | None
+    score: float
+
+
 class AskResponse(BaseModel):
     question: str
     answer: str
+    blocked: bool       # True if a guardrail stopped the question or the answer
+    cache_hit: bool     # True if the answer came from the Redis cache
+    sources: list[AskSource]
+    latency_ms: int
 
 
 class RetrieveRequest(AskRequest):
@@ -71,11 +84,13 @@ def health():
 # Plain `def` (not async): the RAG chain is blocking, so FastAPI runs it in a threadpool.
 @app.post("/ask", response_model=AskResponse)
 def ask(req: Annotated[AskRequest, Query()]):
+    qdrant_filter = req.to_qdrant_filter()
     try:
-        result = cached_answer(req.question, req.to_qdrant_filter())
+        result = guarded_answer(req.question, qdrant_filter)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"RAG pipeline failed: {e}")
-    return AskResponse(question=req.question, answer=result)
+    save_chat(result, filter_key(qdrant_filter))   # log every answer, blocked ones too
+    return AskResponse(**result)
 
 
 @app.post("/retrieve", response_model=RetrieveResponse)
@@ -100,3 +115,17 @@ def retrieve(req: Annotated[RetrieveRequest, Query()]):
             for doc in docs
         ],
     )
+
+
+@app.get('/history')
+def history(limit : int = Query(20 , ge = 10 , lt = 100)):
+    return [
+        {"id": r.id, "created_at": r.created_at, "question": r.question, "answer": r.answer,
+         "blocked": r.blocked, "cache_hit": r.cache_hit, "latency_ms": r.latency_ms}
+        for r in get_history(limit)
+    ]
+
+@app.get('/stats')
+def stats():
+    return get_stats()
+
