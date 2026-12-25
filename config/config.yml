@@ -1,0 +1,13 @@
+
+models:
+  - type: main
+    engine: openai
+    model: gpt-4o-mini          # cheap model just for the yes/no checks
+
+rails:
+  input:
+    flows:
+      - self check input
+  output:
+    flows:
+      - self check output
